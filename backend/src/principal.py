@@ -29,9 +29,13 @@ def current_user(credentials: Annotated[HTTPAuthorizationCredentials | None, Dep
     return user
 
 
-def require(role: Role):
+def require(*roles: Role):
+    """Require one of the listed roles."""
+    allowed = tuple(Role(role) for role in roles)
+
     def check(user=Depends(current_user)):
-        if user["role"] != role:
-            raise Problem(403, "forbidden", f"Action requires role: {role}.")
+        if Role(user["role"]) not in allowed:
+            names = ", ".join(role.value for role in allowed)
+            raise Problem(403, "forbidden", f"Action requires role: {names}.")
         return user
     return check

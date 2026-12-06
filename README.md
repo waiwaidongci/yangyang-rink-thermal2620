@@ -2,6 +2,8 @@
 
 芦原体育中心制冰组的纯后端工作流。按固定时间窗口记录每次补冰热负荷，用日内周期和趋势估计未来工作窗口。向制冰班输出预测和留出误差，供班次间隔安排。
 
+在预测获批之后，分表停记期间另有一套逐窗用电还原与结班接口，见“分表停记：逐窗还原与结班”。
+
 ## 本机启动
 
 ```bash
@@ -52,9 +54,33 @@ curl --fail http://127.0.0.1:18243/api/auth/login \
 
 调优字段为 `horizon`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。
 
+## 分表停记：逐窗还原与结班
+
+分表停记后，用停表前**已获批**的季节预测作为各窗先验，按跨窗抄表区间还原逐窗用电。
+
+1. `POST /api/submeters` 绑定已获批运行与窗口范围：`name`、`run_id`、`window_start`、`window_end`。预测未覆盖的窗口会被拒绝。
+2. `PUT /api/submeters/{id}/readings` 写入一段抄表：`reading_id`（同流内唯一，重复即更正）、`start_slot`、`end_slot`、`total_kwh`（闭区间）。区间可以跨窗、可以重叠。
+3. `GET /api/submeters/{id}/restoration` 返回逐窗 `windows`、逐段 `segments`（每段都有 `restored_kwh`、`residual_kwh`、`balanced`）、目标 `objective_sq_error` 与 `status`。
+
+还原在每窗的 `0–400 kWh` 量程内，取与预测平方偏差和最小、且每段抄表都精确对上的分法（`backend/src/domain/restore.py` 的带界等式约束最小二乘）。晚到或更正的抄表会重新求解，其余窗口随之更新。
+
+`status=conflict` 表示抄数互相矛盾。此时 `conflicts[].window_start/window_end` 指出冲突区间，`readings` 给出不可同时成立的最小抄表组；结班与开单都会被 409 `reading_conflict` 暂停，响应体同样带上 `conflicts`。
+
+## 结班与补差
+
+1. `POST /api/submeters/{id}/sheets` 开一张班单，窗口必须落在流范围内且不与既有班单重叠。
+2. `POST /api/submeters/{id}/sheets/{sheet_id}/close` 由值班员（`reviewer`）按当前还原结果结班。
+
+结班后该班单的逐窗数值（原数）冻结。此后如果更正或晚到抄表改变了已冻结窗口，`restored - 原数 - 已转补差` 的差额会作为逐窗补差进入下一张未结班单：
+
+* 补差在开单、改抄表时同步到当前未结班单（`carry` / `carry_pending`），结班时写入该单 `carry`；
+* 已结班单的 `settlement_kwh` 是“该单窗口原数 + 该单转入补差”；
+* 每窗只计未结部分，重复请求、重复更正、重试结班都不会重复入账；
+* 抄表或还原冲突时不能开单或结班，先核对冲突区间。
+
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
+- `backend/src/domain/` 定义观测、算法、复核门槛、分表还原（`restore.py`）与补差（`shifts.py`）。
 - `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
